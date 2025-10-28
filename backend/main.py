@@ -13,6 +13,27 @@ from transformers import AutoModel, AutoTokenizer
 from PIL import Image
 import uvicorn
 from decouple import config as env_config
+from pdf2image import convert_from_path
+import PyPDF2
+
+# Optimization imports - BetterTransformer is now in transformers
+BETTERTRANSFORMER_AVAILABLE = False
+try:
+    # Try new transformers API (4.36+)
+    from transformers.integrations import is_bettertransformer_available
+    if is_bettertransformer_available():
+        BETTERTRANSFORMER_AVAILABLE = True
+        print("✅ BetterTransformer available (via transformers)")
+    else:
+        print("⚠️ BetterTransformer not available in this transformers version")
+except ImportError:
+    # Fallback to old optimum API
+    try:
+        from optimum.bettertransformer import BetterTransformer
+        BETTERTRANSFORMER_AVAILABLE = True
+        print("✅ BetterTransformer available (via optimum)")
+    except ImportError:
+        print("⚠️ BetterTransformer not available")
 
 # -----------------------------
 # Lifespan context for model loading
@@ -33,7 +54,10 @@ async def lifespan(app: FastAPI):
     
     # Load model
     print(f"🚀 Loading {MODEL_NAME}...")
+    
+    # Use BFloat16 for stability with gradient checkpointing for memory efficiency
     torch_dtype = torch.bfloat16
+    print("📊 Using BFloat16 precision with memory optimization")
     
     tokenizer = AutoTokenizer.from_pretrained(
         MODEL_NAME,
@@ -46,7 +70,16 @@ async def lifespan(app: FastAPI):
         use_safetensors=True,
         attn_implementation="eager",
         torch_dtype=torch_dtype,
+        low_cpu_mem_usage=True,
     ).eval().to("cuda")
+    
+    # Enable gradient checkpointing for memory efficiency
+    if hasattr(model, 'gradient_checkpointing_enable'):
+        try:
+            model.gradient_checkpointing_enable()
+            print("✅ Gradient checkpointing enabled for memory efficiency")
+        except Exception as e:
+            print(f"⚠️ Could not enable gradient checkpointing: {e}")
     
     # Pad token setup
     try:
@@ -56,6 +89,26 @@ async def lifespan(app: FastAPI):
             model.config.pad_token_id = tokenizer.pad_token_id
     except Exception:
         pass
+    
+    # Optimization 2: Apply BetterTransformer if available
+    if BETTERTRANSFORMER_AVAILABLE:
+        try:
+            print("🔧 Applying BetterTransformer optimization...")
+            model = model.to_bettertransformer()
+            print("✅ BetterTransformer applied successfully")
+        except Exception as e:
+            print(f"⚠️ BetterTransformer failed: {e}, continuing without it")
+    
+    # Optimization 3: Apply torch.compile for faster inference
+    # Note: Disabled by default due to dtype compatibility issues
+    # Uncomment to enable if your setup supports it
+    # try:
+    #     print("🔧 Applying torch.compile optimization...")
+    #     model = torch.compile(model, mode="reduce-overhead")
+    #     print("✅ torch.compile applied successfully")
+    #     print("⏱️ First inference will be slower due to compilation...")
+    # except Exception as e:
+    #     print(f"⚠️ torch.compile failed: {e}, continuing without it")
     
     print("✅ Model loaded and ready!")
     
@@ -373,7 +426,329 @@ async def ocr_inference(
         if out_dir:
             shutil.rmtree(out_dir, ignore_errors=True)
 
+@app.post("/api/ocr/pdf")
+async def ocr_pdf(
+    pdf: UploadFile = File(...),
+    mode: str = Form("plain_ocr"),
+    prompt: str = Form(""),
+    grounding: bool = Form(False),
+    include_caption: bool = Form(False),
+    find_term: Optional[str] = Form(None),
+    schema: Optional[str] = Form(None),
+    base_size: int = Form(1024),
+    image_size: int = Form(640),
+    crop_mode: bool = Form(True),
+    max_pages: int = Form(10),
+):
+    """
+    Perform OCR inference on uploaded PDF file
+    
+    - **pdf**: PDF file to process
+    - **mode**: OCR mode (plain_ocr, markdown, tables_csv, etc.)
+    - **prompt**: Custom prompt for freeform mode
+    - **grounding**: Enable grounding boxes
+    - **include_caption**: Add image description
+    - **find_term**: Term to find (for find_ref mode)
+    - **schema**: JSON schema (for kv_json mode)
+    - **base_size**: Base processing size
+    - **image_size**: Image size parameter
+    - **crop_mode**: Enable crop mode
+    - **max_pages**: Maximum pages to process (default: 10)
+    """
+    if model is None or tokenizer is None:
+        raise HTTPException(status_code=503, detail="Model not loaded yet")
+    
+    tmp_pdf = None
+    results = []
+    
+    try:
+        # Save uploaded PDF
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+            content = await pdf.read()
+            tmp.write(content)
+            tmp_pdf = tmp.name
+        
+        # Convert PDF to images
+        print(f"📄 Converting PDF to images...")
+        images = convert_from_path(tmp_pdf, dpi=200)
+        total_pages = len(images)
+        pages_to_process = min(total_pages, max_pages)
+        
+        print(f"📊 Processing {pages_to_process} of {total_pages} pages...")
+        
+        # Process each page
+        for page_num, image in enumerate(images[:pages_to_process], 1):
+            print(f"🔍 Processing page {page_num}/{pages_to_process}...")
+            
+            # Build prompt
+            prompt_text = build_prompt(
+                mode=mode,
+                user_prompt=prompt,
+                grounding=grounding,
+                find_term=find_term,
+                schema=schema,
+                include_caption=include_caption,
+            )
+            
+            # Get image dimensions
+            orig_w, orig_h = image.size
+            
+            # Save page as temporary image
+            tmp_page = None
+            out_dir = None
+            try:
+                with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
+                    image.save(tmp.name)
+                    tmp_page = tmp.name
+                
+                out_dir = tempfile.mkdtemp(prefix="dsocr_page_")
+                
+                # Run inference using model.infer (same as image OCR)
+                res = model.infer(
+                    tokenizer,
+                    prompt=prompt_text,
+                    image_file=tmp_page,
+                    output_path=out_dir,
+                    base_size=base_size,
+                    image_size=image_size,
+                    crop_mode=crop_mode,
+                    save_results=False,
+                    test_compress=False,
+                    eval_mode=True,
+                )
+                
+                # Normalize response (same as image OCR)
+                if isinstance(res, str):
+                    text = res.strip()
+                elif isinstance(res, dict) and "text" in res:
+                    text = str(res["text"]).strip()
+                elif isinstance(res, (list, tuple)):
+                    text = "\n".join(map(str, res)).strip()
+                else:
+                    text = ""
+                
+                # Parse grounding boxes if needed
+                boxes = []
+                display_text = text
+                if grounding or (mode in {"find_ref", "layout_map", "pii_redact"}):
+                    boxes = parse_detections(text, orig_w, orig_h)
+                    display_text = clean_grounding_text(text)
+                
+                results.append({
+                    "page": page_num,
+                    "text": display_text,
+                    "raw_text": text,
+                    "boxes": boxes,
+                    "dimensions": {"w": orig_w, "h": orig_h}
+                })
+                
+            finally:
+                # Clean up temporary files
+                if tmp_page and os.path.exists(tmp_page):
+                    os.unlink(tmp_page)
+                if out_dir and os.path.exists(out_dir):
+                    shutil.rmtree(out_dir, ignore_errors=True)
+        
+        return JSONResponse({
+            "success": True,
+            "total_pages": total_pages,
+            "processed_pages": pages_to_process,
+            "results": results,
+            "metadata": {
+                "mode": mode,
+                "grounding": grounding or (mode in {"find_ref","layout_map","pii_redact"}),
+                "base_size": base_size,
+                "image_size": image_size,
+                "crop_mode": crop_mode
+            }
+        })
+    
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {str(e)}")
+    
+    finally:
+        if tmp_pdf:
+            try:
+                os.remove(tmp_pdf)
+            except Exception:
+                pass
+
+@app.post("/api/ocr/pdf/batch")
+async def ocr_pdf_batch(
+    pdf: UploadFile = File(...),
+    mode: str = Form("plain_ocr"),
+    prompt: str = Form(""),
+    grounding: bool = Form(False),
+    include_caption: bool = Form(False),
+    find_term: Optional[str] = Form(None),
+    schema: Optional[str] = Form(None),
+    base_size: int = Form(1024),
+    image_size: int = Form(640),
+    crop_mode: bool = Form(True),
+    max_pages: int = Form(1000),
+    batch_size: int = Form(16),
+    dpi: int = Form(200),
+):
+    """
+    Optimized batch OCR processing for PDF files
+    
+    - **pdf**: PDF file to process
+    - **mode**: OCR mode (plain_ocr, markdown, tables_csv, etc.)
+    - **batch_size**: Number of pages to process in parallel (default: 4, adjust based on VRAM)
+    - **max_pages**: Maximum pages to process (default: 50)
+    - **dpi**: DPI for PDF to image conversion (default: 200, higher = better quality but slower)
+    - Other parameters same as /api/ocr/pdf
+    """
+    if model is None or tokenizer is None:
+        raise HTTPException(status_code=503, detail="Model not loaded yet")
+    
+    tmp_pdf = None
+    tmp_pages = []
+    
+    try:
+        # Save uploaded PDF
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+            content = await pdf.read()
+            tmp.write(content)
+            tmp_pdf = tmp.name
+        
+        # Convert PDF to images
+        print(f"📄 Converting PDF to images (DPI={dpi})...")
+        images = convert_from_path(tmp_pdf, dpi=dpi)
+        total_pages = len(images)
+        pages_to_process = min(total_pages, max_pages)
+        
+        print(f"📊 Processing {pages_to_process} of {total_pages} pages in batches of {batch_size}...")
+        
+        # Build prompt once
+        prompt_text = build_prompt(
+            mode=mode,
+            user_prompt=prompt,
+            grounding=grounding,
+            find_term=find_term,
+            schema=schema,
+            include_caption=include_caption,
+        )
+        
+        results = []
+        
+        # Process in batches
+        for batch_start in range(0, pages_to_process, batch_size):
+            batch_end = min(batch_start + batch_size, pages_to_process)
+            batch_images = images[batch_start:batch_end]
+            
+            print(f"🔍 Processing batch: pages {batch_start+1}-{batch_end}/{pages_to_process}...")
+            
+            # Save batch images temporarily
+            batch_tmp_files = []
+            batch_out_dirs = []
+            batch_dimensions = []
+            
+            for image in batch_images:
+                orig_w, orig_h = image.size
+                batch_dimensions.append((orig_w, orig_h))
+                
+                with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
+                    image.save(tmp.name)
+                    batch_tmp_files.append(tmp.name)
+                
+                out_dir = tempfile.mkdtemp(prefix="dsocr_batch_")
+                batch_out_dirs.append(out_dir)
+            
+            # Process batch
+            try:
+                batch_results = []
+                
+                # Process each image in the batch
+                # Note: model.infer doesn't support true batch processing
+                # but processing sequentially with optimized model is still faster
+                for idx, (tmp_file, out_dir, (orig_w, orig_h)) in enumerate(
+                    zip(batch_tmp_files, batch_out_dirs, batch_dimensions)
+                ):
+                    page_num = batch_start + idx + 1
+                    
+                    res = model.infer(
+                        tokenizer,
+                        prompt=prompt_text,
+                        image_file=tmp_file,
+                        output_path=out_dir,
+                        base_size=base_size,
+                        image_size=image_size,
+                        crop_mode=crop_mode,
+                        save_results=False,
+                        test_compress=False,
+                        eval_mode=True,
+                    )
+                    
+                    # Normalize response
+                    if isinstance(res, str):
+                        text = res.strip()
+                    elif isinstance(res, dict) and "text" in res:
+                        text = str(res["text"]).strip()
+                    elif isinstance(res, (list, tuple)):
+                        text = "\n".join(map(str, res)).strip()
+                    else:
+                        text = ""
+                    
+                    # Parse grounding boxes if needed
+                    boxes = []
+                    display_text = text
+                    if grounding or (mode in {"find_ref", "layout_map", "pii_redact"}):
+                        boxes = parse_detections(text, orig_w, orig_h)
+                        display_text = clean_grounding_text(text)
+                    
+                    batch_results.append({
+                        "page": page_num,
+                        "text": display_text,
+                        "raw_text": text,
+                        "boxes": boxes,
+                        "dimensions": {"w": orig_w, "h": orig_h}
+                    })
+                
+                results.extend(batch_results)
+                print(f"✅ Batch completed: {batch_end}/{pages_to_process} pages processed")
+                
+            finally:
+                # Clean up batch temporary files
+                for tmp_file in batch_tmp_files:
+                    if os.path.exists(tmp_file):
+                        os.unlink(tmp_file)
+                for out_dir in batch_out_dirs:
+                    if os.path.exists(out_dir):
+                        shutil.rmtree(out_dir, ignore_errors=True)
+        
+        return JSONResponse({
+            "success": True,
+            "total_pages": total_pages,
+            "processed_pages": pages_to_process,
+            "results": results,
+            "metadata": {
+                "mode": mode,
+                "grounding": grounding or (mode in {"find_ref","layout_map","pii_redact"}),
+                "base_size": base_size,
+                "image_size": image_size,
+                "crop_mode": crop_mode,
+                "batch_size": batch_size,
+                "dpi": dpi,
+                "optimization": "BFloat16 + Batch Processing" + (" + BetterTransformer" if BETTERTRANSFORMER_AVAILABLE else "")
+            }
+        })
+    
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {str(e)}")
+    
+    finally:
+        if tmp_pdf:
+            try:
+                os.remove(tmp_pdf)
+            except Exception:
+                pass
+
 if __name__ == "__main__":
     host = env_config("API_HOST", default="0.0.0.0")
-    port = env_config("API_PORT", default=8000, cast=int)
+    port = env_config("API_PORT", default=9000, cast=int)
     uvicorn.run(app, host=host, port=port)

@@ -78,15 +78,7 @@ lerna-debug.log*
 .dockerignore
 
 # Models (keep structure, ignore downloads)
-models/hub/models--*/blobs/*
-models/hub/models--*/snapshots/*/pytorch_model*.bin
-models/hub/models--*/snapshots/*/model*.safetensors
-models/hub/models--*/snapshots/*/*.msgpack
-*.bin
-*.safetensors
-*.msgpack
-*.h5
-*.onnx
+models/
 
 # Temporary files
 tmp/
